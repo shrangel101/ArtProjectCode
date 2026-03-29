@@ -14,6 +14,7 @@
 // ---------------- Encoder Configuration ---------------
 #define ENCODER_COUNT   4
 #define COUNTS_PER_REV  1024
+#define MULTI_TURN_REV  50
 #define READ_TIMEOUT_MS 40      // per Modbus read
 
 // RS-485 serial (to encoders)
@@ -55,10 +56,18 @@ uint16_t modbusCRC(const uint8_t *data, uint8_t len) {
   return crc;
 }
 
-// ------------- Read encoder (Modbus 0x03, reg 0x0000) --
-bool readEncoder(uint8_t id, uint16_t &value) {
-  // Request: [ID, 0x03, 0x00, 0x00, 0x00, 0x01, CRC_LO, CRC_HI]
-  uint8_t req[8] = { id, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 };
+// ------------- Read holding registers (Modbus 0x03) --
+bool readHoldingRegisters(uint8_t id, uint16_t startReg, uint16_t regCount, uint8_t *dataOut, uint8_t dataLen) {
+  if (regCount == 0) return false;
+  if (dataLen < (uint8_t)(regCount * 2)) return false;
+
+  // Request: [ID, 0x03, REG_HI, REG_LO, COUNT_HI, COUNT_LO, CRC_LO, CRC_HI]
+  uint8_t req[8] = {
+    id, 0x03,
+    (uint8_t)(startReg >> 8), (uint8_t)(startReg & 0xFF),
+    (uint8_t)(regCount >> 8), (uint8_t)(regCount & 0xFF),
+    0x00, 0x00
+  };
   uint16_t crc = modbusCRC(req, 6);
   req[6] = crc & 0xFF;
   req[7] = crc >> 8;
@@ -74,29 +83,49 @@ bool readEncoder(uint8_t id, uint16_t &value) {
   delayMicroseconds(2000);
   enableRx();
 
-  // Read response: expect 7 bytes [ID, 0x03, 0x02, HI, LO, CRC_LO, CRC_HI]
-  uint8_t resp[7];
+  // Read response: [ID, 0x03, BYTE_COUNT, DATA..., CRC_LO, CRC_HI]
+  const uint8_t expectedBytes = (uint8_t)(5 + regCount * 2);
+  uint8_t resp[32];
   uint8_t bytesRead = 0;
   uint32_t startTime = millis();
 
-  while ((millis() - startTime < READ_TIMEOUT_MS) && (bytesRead < 7)) {
+  while ((millis() - startTime < READ_TIMEOUT_MS) && (bytesRead < expectedBytes) && (bytesRead < sizeof(resp))) {
     if (rs485.available()) {
       resp[bytesRead++] = rs485.read();
       startTime = millis();  // reset timeout on each byte
     }
   }
 
-  if (bytesRead != 7) return false;
+  if (bytesRead != expectedBytes) return false;
   if (resp[0] != id)  return false;
   if (resp[1] != 0x03) return false;
-  if (resp[2] != 0x02) return false;
+  if (resp[2] != (uint8_t)(regCount * 2)) return false;
 
-  // CRC check over first 5 bytes
-  uint16_t recvCRC = (resp[6] << 8) | resp[5];
-  uint16_t calcCRC = modbusCRC(resp, 5);
+  uint16_t recvCRC = (resp[bytesRead - 1] << 8) | resp[bytesRead - 2];
+  uint16_t calcCRC = modbusCRC(resp, bytesRead - 2);
   if (recvCRC != calcCRC) return false;
 
-  value = (resp[3] << 8) | resp[4];
+  for (uint8_t i = 0; i < (uint8_t)(regCount * 2); i++) {
+    dataOut[i] = resp[3 + i];
+  }
+  return true;
+}
+
+// Read encoder 32-bit absolute value from registers 0x0000~0x0001.
+bool readEncoderValue32(uint8_t id, uint32_t &value32) {
+  uint8_t data[4];
+  if (!readHoldingRegisters(id, 0x0000, 2, data, sizeof(data))) return false;
+  value32 = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+            ((uint32_t)data[2] << 8)  | ((uint32_t)data[3]);
+  return true;
+}
+
+bool readEncoderSingleTurnCount(uint8_t id, uint16_t &count) {
+  uint32_t value32 = 0;
+  if (!readEncoderValue32(id, value32)) return false;
+  // For this installation: 50 turns, 10-bit (1024 counts/turn).
+  // Convert absolute multi-turn value to single-turn phase for angle transport.
+  count = (uint16_t)(value32 % COUNTS_PER_REV);
   return true;
 }
 
@@ -151,9 +180,9 @@ bool writeRegister(uint8_t slave, uint16_t reg, uint16_t val) {
 
 // ------------- Find any encoder on 1..127 ---------------
 int findEncoderAnyId() {
-  uint16_t dummy;
+  uint32_t dummy;
   for (uint8_t id = 1; id <= 127; id++) {
-    if (readEncoder(id, dummy)) {
+    if (readEncoderValue32(id, dummy)) {
       return id;
     }
   }
@@ -191,7 +220,7 @@ bool performTag(uint8_t newId) {
   delay(200);
 
   uint16_t checkRaw;
-  if (readEncoder(newId, checkRaw)) {
+  if (readEncoderSingleTurnCount(newId, checkRaw)) {
     Serial.print(F("Verification OK at NEW ID "));
     Serial.print(newId);
     Serial.print(F(" (raw="));
@@ -213,7 +242,7 @@ bool setEncoderZero(uint8_t encoderId) {
   Serial.println(encoderId);
 
   uint16_t beforeRaw = 0;
-  if (readEncoder(encoderId, beforeRaw)) {
+  if (readEncoderSingleTurnCount(encoderId, beforeRaw)) {
     Serial.print(F("Before ZERO raw="));
     Serial.println(beforeRaw);
   } else {
@@ -231,16 +260,30 @@ bool setEncoderZero(uint8_t encoderId) {
   delay(150);
 
   uint16_t afterRaw = 0;
-  if (readEncoder(encoderId, afterRaw)) {
+  bool sawNearZero = false;
+  for (uint8_t i = 0; i < 6; i++) {
+    if (readEncoderSingleTurnCount(encoderId, afterRaw)) {
+      uint16_t wrapped = afterRaw % COUNTS_PER_REV;
+      // Accept values near 0 or near full-scale wrap.
+      if (wrapped <= 6 || wrapped >= (COUNTS_PER_REV - 6)) {
+        sawNearZero = true;
+        break;
+      }
+    }
+    delay(25);
+  }
+  if (sawNearZero) {
     Serial.print(F("After ZERO raw="));
     Serial.println(afterRaw);
   } else {
-    Serial.println(F("WARNING: Could not read encoder after ZERO"));
+    Serial.print(F("WARNING: ZERO verify not near 0, last raw="));
+    Serial.println(afterRaw);
+    return false;
   }
 
   // Refresh angles immediately so Pico sees updated value on next read
   uint8_t idx = encoderId - 1;
-  if (idx < ENCODER_COUNT && readEncoder(encoderId, afterRaw)) {
+  if (idx < ENCODER_COUNT && readEncoderSingleTurnCount(encoderId, afterRaw)) {
     float deg = (float)(afterRaw % COUNTS_PER_REV) * (360.0f / (COUNTS_PER_REV - 1));
     angles[idx] = deg;
   }
@@ -255,7 +298,7 @@ void updateAngles() {
     uint8_t  encoderID = i + 1;
     uint16_t raw;
 
-    if (readEncoder(encoderID, raw)) {
+    if (readEncoderSingleTurnCount(encoderID, raw)) {
       float deg = (float)(raw % COUNTS_PER_REV) * (360.0f / (COUNTS_PER_REV - 1));
       angles[i] = deg;
     } else {

@@ -926,6 +926,31 @@ def restore_zero_offsets() -> None:
     if not any_sent:
         logger.info("[RESTORE] No zero offsets were available to restore")
 
+def migrate_legacy_zero_offsets() -> bool:
+    """
+    This system uses encoder-hardware persistent zero (Modbus reg 0x0008).
+    Legacy software may have stored non-zero software offsets after ZERO.
+    Those values can shift position after reboot when reapplied.
+    """
+    changed = False
+    for mid in MOTORS:
+        if not HAS_ENCODER.get(mid, False):
+            continue
+        raw_zero = motor_zero_raw.get(mid)
+        if raw_zero is None:
+            continue
+        if abs(float(raw_zero)) > 1e-6:
+            logger.warning(
+                "[RESTORE] Migrating legacy zero offset for motor %s from %.6f -> 0.000000",
+                mid,
+                float(raw_zero),
+            )
+            motor_zero_raw[mid] = 0.0
+            changed = True
+    if changed:
+        sync_restore_file_from_memory()
+    return changed
+
 def restore_running_programs() -> None:
     state = load_restore_state()
     for mid in MOTORS:
@@ -1005,6 +1030,7 @@ def startup() -> None:
 
     restore_state = load_restore_state()
     apply_restore_state_to_memory(restore_state)
+    migrate_legacy_zero_offsets()
 
     try:
         pico = PicoSerial(PICO_PORT, PICO_BAUD)
@@ -1091,12 +1117,14 @@ def set_zero(id: int):
         last_lines = lines
         if any(l == "OK" for l in lines):
             try:
-                motor_zero_raw[mid] = get_raw_pos_enc_deg(mid)
+                # Encoder zero is persisted in hardware (Modbus reg 0x0008).
+                # Keep software zero reference at exactly 0 to avoid reboot shifts.
+                motor_zero_raw[mid] = 0.0
                 mark_restore_state(mid, restore_running=False, restore_mode="idle")
                 sync_restore_file_from_memory()
                 logger.info("[ZERO] Saved raw zero for motor %s -> %.6f", mid, motor_zero_raw[mid])
             except Exception:
-                logger.exception("[ZERO] Could not capture raw zero for motor %s after ZERO", mid)
+                logger.exception("[ZERO] Could not persist zero metadata for motor %s after ZERO", mid)
             return {"ok": True, "resp": lines}
         if any("no_encoder" in l.lower() for l in lines):
             time.sleep(0.15)
