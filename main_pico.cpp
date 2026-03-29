@@ -412,7 +412,8 @@ static void cmd_get_raw_pos(int m) {
 
 static bool arduino_zero_encoder(int enc_index_zero_based) {
     if (!valid_enc(enc_index_zero_based)) return false;
-    uint8_t msg[2] = { (uint8_t)'Z', (uint8_t)(enc_index_zero_based + 1) };
+    // Protocol: Pico sends encoder index 0..3. Arduino maps index->ID (index+1).
+    uint8_t msg[2] = { (uint8_t)'Z', (uint8_t)enc_index_zero_based };
     mutex_enter_blocking(&i2c_mutex);
     int w = i2c_write_blocking(I2C_PORT, I2C_ADDR, msg, 2, false);
     mutex_exit(&i2c_mutex);

@@ -316,7 +316,7 @@ void onI2CRequest() {
 
 // Commands from Pico:
 //   'T' <newID>           -> change encoder ID
-//   'Z' <encoderIndex>    -> set current position as zero for encoder index 0..3
+//   'Z' <encoderIndex>    -> zero request for encoder index 0..3 (NOT encoder ID)
 void onI2CReceive(int numBytes) {
   if (numBytes <= 0) return;
 
@@ -387,7 +387,7 @@ void loop() {
   }
 
   if (doZero) {
-    uint8_t encoderId = zeroIndex + 1;   // map 0..3 -> encoder IDs 1..4
+    uint8_t encoderId = zeroIndex + 1;   // Arduino converts index 0..3 -> Modbus encoder ID 1..4
     bool ok = setEncoderZero(encoderId);
 
     noInterrupts();
