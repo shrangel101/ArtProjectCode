@@ -412,7 +412,8 @@ static void cmd_get_raw_pos(int m) {
 
 static bool arduino_zero_encoder(int enc_index_zero_based) {
     if (!valid_enc(enc_index_zero_based)) return false;
-    uint8_t msg[2] = { (uint8_t)'Z', (uint8_t)(enc_index_zero_based + 1) };
+    // Protocol: Pico sends encoder index 0..3. Arduino maps index->ID (index+1).
+    uint8_t msg[2] = { (uint8_t)'Z', (uint8_t)enc_index_zero_based };
     mutex_enter_blocking(&i2c_mutex);
     int w = i2c_write_blocking(I2C_PORT, I2C_ADDR, msg, 2, false);
     mutex_exit(&i2c_mutex);
@@ -450,6 +451,24 @@ static void cmd_zero(int m) {
     critical_section_exit(&enc_cs);
 
     sleep_ms(120);
+
+    bool verify_ok = false;
+    const int ei_verify = motor_encoder_map[m];
+    for (int i = 0; i < 25; i++) {
+        critical_section_enter_blocking(&enc_cs);
+        bool ready = shared_ok[ei_verify] && enc_seen[ei_verify];
+        float a = shared_abs_angle[ei_verify];
+        critical_section_exit(&enc_cs);
+
+        if (ready) {
+            if (a <= 3.0f || a >= 357.0f) {
+                verify_ok = true;
+                break;
+            }
+        }
+        sleep_ms(20);
+    }
+    if (!verify_ok) { uart_err("zero_verify_failed"); return; }
 
     char out[96];
     snprintf(out, sizeof(out), "ZERO_SET:M%d=encoder", m);

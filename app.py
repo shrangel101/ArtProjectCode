@@ -282,7 +282,7 @@ Mode = Literal["idle", "rotation", "angular"]
 _active_mode: Dict[int, Mode] = {m: "idle" for m in MOTORS}
 _running: Dict[int, bool] = {m: False for m in MOTORS}
 _state_lock = threading.Lock()
-_restore_file_lock = threading.Lock()
+_restore_file_lock = threading.RLock()
 _shutdown_lock = threading.Lock()
 _shutdown_handled = False
 
@@ -431,33 +431,35 @@ def save_restore_state(data: Dict[str, Any]) -> None:
         tmp_path.replace(final_path)
 
 def sync_restore_file_from_memory() -> None:
-    data = load_restore_state()
-    for mid in MOTORS:
+    with _restore_file_lock:
+        data = load_restore_state()
+        for mid in MOTORS:
+            key = str(mid)
+            data["motors"][key]["ratio"] = float(motor_ratio[mid])
+            data["motors"][key]["enc_map"] = motor_enc_map[mid]
+            data["motors"][key]["enc_inv"] = int(motor_enc_inv[mid])
+            data["motors"][key]["zero_raw"] = motor_zero_raw[mid]
+            data["motors"][key]["restore_running"] = bool(is_running(mid))
+            data["motors"][key]["restore_mode"] = str(get_mode(mid))
+        save_restore_state(data)
+
+def mark_restore_state(mid: int, *, restore_running: Optional[bool] = None, restore_mode: Optional[str] = None) -> None:
+    with _restore_file_lock:
+        data = load_restore_state()
         key = str(mid)
         data["motors"][key]["ratio"] = float(motor_ratio[mid])
         data["motors"][key]["enc_map"] = motor_enc_map[mid]
         data["motors"][key]["enc_inv"] = int(motor_enc_inv[mid])
         data["motors"][key]["zero_raw"] = motor_zero_raw[mid]
-        data["motors"][key]["restore_running"] = bool(is_running(mid))
-        data["motors"][key]["restore_mode"] = str(get_mode(mid))
-    save_restore_state(data)
-
-def mark_restore_state(mid: int, *, restore_running: Optional[bool] = None, restore_mode: Optional[str] = None) -> None:
-    data = load_restore_state()
-    key = str(mid)
-    data["motors"][key]["ratio"] = float(motor_ratio[mid])
-    data["motors"][key]["enc_map"] = motor_enc_map[mid]
-    data["motors"][key]["enc_inv"] = int(motor_enc_inv[mid])
-    data["motors"][key]["zero_raw"] = motor_zero_raw[mid]
-    if restore_running is not None:
-        data["motors"][key]["restore_running"] = bool(restore_running)
-    else:
-        data["motors"][key]["restore_running"] = bool(is_running(mid))
-    if restore_mode is not None:
-        data["motors"][key]["restore_mode"] = restore_mode
-    else:
-        data["motors"][key]["restore_mode"] = str(get_mode(mid))
-    save_restore_state(data)
+        if restore_running is not None:
+            data["motors"][key]["restore_running"] = bool(restore_running)
+        else:
+            data["motors"][key]["restore_running"] = bool(is_running(mid))
+        if restore_mode is not None:
+            data["motors"][key]["restore_mode"] = restore_mode
+        else:
+            data["motors"][key]["restore_mode"] = str(get_mode(mid))
+        save_restore_state(data)
 
 def apply_restore_state_to_memory(data: Dict[str, Any]) -> None:
     norm = _normalize_restore_state(data)
@@ -470,22 +472,23 @@ def apply_restore_state_to_memory(data: Dict[str, Any]) -> None:
         motor_zero_raw[mid] = item["zero_raw"]
 
 def sync_restore_config_from_memory(*, keep_running_flags: bool = True) -> None:
-    data = load_restore_state()
-    for mid in MOTORS:
-        key = str(mid)
-        old_running = bool(data["motors"][key].get("restore_running", False))
-        old_mode = str(data["motors"][key].get("restore_mode", "idle"))
-        data["motors"][key]["ratio"] = float(motor_ratio[mid])
-        data["motors"][key]["enc_map"] = motor_enc_map[mid]
-        data["motors"][key]["enc_inv"] = int(motor_enc_inv[mid])
-        data["motors"][key]["zero_raw"] = motor_zero_raw[mid]
-        if keep_running_flags:
-            data["motors"][key]["restore_running"] = old_running
-            data["motors"][key]["restore_mode"] = old_mode
-        else:
-            data["motors"][key]["restore_running"] = bool(is_running(mid))
-            data["motors"][key]["restore_mode"] = str(get_mode(mid))
-    save_restore_state(data)
+    with _restore_file_lock:
+        data = load_restore_state()
+        for mid in MOTORS:
+            key = str(mid)
+            old_running = bool(data["motors"][key].get("restore_running", False))
+            old_mode = str(data["motors"][key].get("restore_mode", "idle"))
+            data["motors"][key]["ratio"] = float(motor_ratio[mid])
+            data["motors"][key]["enc_map"] = motor_enc_map[mid]
+            data["motors"][key]["enc_inv"] = int(motor_enc_inv[mid])
+            data["motors"][key]["zero_raw"] = motor_zero_raw[mid]
+            if keep_running_flags:
+                data["motors"][key]["restore_running"] = old_running
+                data["motors"][key]["restore_mode"] = old_mode
+            else:
+                data["motors"][key]["restore_running"] = bool(is_running(mid))
+                data["motors"][key]["restore_mode"] = str(get_mode(mid))
+        save_restore_state(data)
 
 def persist_running_state_for_shutdown() -> None:
     try:
@@ -926,6 +929,31 @@ def restore_zero_offsets() -> None:
     if not any_sent:
         logger.info("[RESTORE] No zero offsets were available to restore")
 
+def migrate_legacy_zero_offsets() -> bool:
+    """
+    This system uses encoder-hardware persistent zero (Modbus reg 0x0008).
+    Legacy software may have stored non-zero software offsets after ZERO.
+    Those values can shift position after reboot when reapplied.
+    """
+    changed = False
+    for mid in MOTORS:
+        if not HAS_ENCODER.get(mid, False):
+            continue
+        raw_zero = motor_zero_raw.get(mid)
+        if raw_zero is None:
+            continue
+        if abs(float(raw_zero)) > 1e-6:
+            logger.warning(
+                "[RESTORE] Migrating legacy zero offset for motor %s from %.6f -> 0.000000",
+                mid,
+                float(raw_zero),
+            )
+            motor_zero_raw[mid] = 0.0
+            changed = True
+    if changed:
+        sync_restore_file_from_memory()
+    return changed
+
 def restore_running_programs() -> None:
     state = load_restore_state()
     for mid in MOTORS:
@@ -1005,6 +1033,7 @@ def startup() -> None:
 
     restore_state = load_restore_state()
     apply_restore_state_to_memory(restore_state)
+    migrate_legacy_zero_offsets()
 
     try:
         pico = PicoSerial(PICO_PORT, PICO_BAUD)
@@ -1091,12 +1120,14 @@ def set_zero(id: int):
         last_lines = lines
         if any(l == "OK" for l in lines):
             try:
-                motor_zero_raw[mid] = get_raw_pos_enc_deg(mid)
+                # Encoder zero is persisted in hardware (Modbus reg 0x0008).
+                # Keep software zero reference at exactly 0 to avoid reboot shifts.
+                motor_zero_raw[mid] = 0.0
                 mark_restore_state(mid, restore_running=False, restore_mode="idle")
                 sync_restore_file_from_memory()
                 logger.info("[ZERO] Saved raw zero for motor %s -> %.6f", mid, motor_zero_raw[mid])
             except Exception:
-                logger.exception("[ZERO] Could not capture raw zero for motor %s after ZERO", mid)
+                logger.exception("[ZERO] Could not persist zero metadata for motor %s after ZERO", mid)
             return {"ok": True, "resp": lines}
         if any("no_encoder" in l.lower() for l in lines):
             time.sleep(0.15)
@@ -1270,7 +1301,7 @@ def status_all():
                 "pos_raw": _last_pos_raw[mid],
                 "target_angle_deg": _last_target_out[mid],
                 "err_deg": _last_err_out[mid],
-                "last_error": _last_error_msg[mid],
+                "last_error_msg": _last_error_msg[mid],
                 "last_update_ts": _last_update_ts[mid],
             }
         )
