@@ -284,7 +284,7 @@ bool setEncoderZero(uint8_t encoderId) {
   // Refresh angles immediately so Pico sees updated value on next read
   uint8_t idx = encoderId - 1;
   if (idx < ENCODER_COUNT && readEncoderSingleTurnCount(encoderId, afterRaw)) {
-    float deg = (float)(afterRaw % COUNTS_PER_REV) * (360.0f / (COUNTS_PER_REV - 1));
+    float deg = (float)(afterRaw % COUNTS_PER_REV) * (360.0f / COUNTS_PER_REV);
     angles[idx] = deg;
   }
 
@@ -299,7 +299,7 @@ void updateAngles() {
     uint16_t raw;
 
     if (readEncoderSingleTurnCount(encoderID, raw)) {
-      float deg = (float)(raw % COUNTS_PER_REV) * (360.0f / (COUNTS_PER_REV - 1));
+      float deg = (float)(raw % COUNTS_PER_REV) * (360.0f / COUNTS_PER_REV);
       angles[i] = deg;
     } else {
       angles[i] = -1.0f;   // OFF / not responding
